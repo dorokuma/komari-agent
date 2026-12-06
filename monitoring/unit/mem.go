@@ -106,6 +106,7 @@ func GetMemHtopLike() RamInfo {
 			}
 			raminfo.Used += info.Shmem
 
+			// 上游自 1.1.41 起停用 Zswap 扣减（无独立压缩内存指标），保持与上游口径一致
 			//if info.Zswap > 0 || info.Zswapped > 0 {
 			//	if raminfo.Used > info.Zswap {
 			//		raminfo.Used -= info.Zswap
