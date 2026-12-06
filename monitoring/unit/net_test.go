@@ -1163,6 +1163,71 @@ func TestTrafficLedgerCorruptBackupOnlyRegularFile(t *testing.T) {
 	})
 }
 
+// TestTrafficLedgerLeafSymlinkRejectedAndReplaced 回归：状态文件路径本身为
+// symlink 时，loadTrafficLedgerLocked 须经 os.Lstat 拒绝加载并保持
+// corruptRegular=false，updateTrafficLedger 走冷启动且原子 Rename 替换链接
+// 本体而非穿透覆盖软链目标。
+func TestTrafficLedgerLeafSymlinkRejectedAndReplaced(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("proc stub only applies on linux")
+	}
+	setMonthRotateForTest(t, 0)
+	now := time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)
+
+	env := newLedgerTestEnv(t, writeProcStub(t, "boot-aaaa", 5000, 1000), 10, true)
+	targetPath := filepath.Join(t.TempDir(), "external-target.json")
+	targetPayload := []byte(`{"cycle_up":9000,"cycle_down":8000,"cycle_key":"forever","boot_key":"boot-aaaa|t=5000","nics":{"eth0":{"tx":50,"rx":60}}}`)
+	if err := os.WriteFile(targetPath, targetPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetPath, env.stateFile); err != nil {
+		t.Fatal(err)
+	}
+
+	l := &trafficLedger{stateFile: env.stateFile}
+	corruptRegular, lerr := loadTrafficLedgerLocked(l)
+	if lerr == nil {
+		t.Fatal("expected loadTrafficLedgerLocked to reject leaf symlink")
+	}
+	if corruptRegular {
+		t.Fatalf("leaf symlink must not be marked corruptRegular, err=%v", lerr)
+	}
+	if l.loaded {
+		t.Fatal("leaf symlink must not mark ledger as loaded")
+	}
+
+	up, down, _, _, err := updateTrafficLedger(env, []nicCounterSample{{Name: "eth0", Sent: 100, Recv: 200}}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up != 100 || down != 200 {
+		t.Fatalf("cold start after leaf symlink rejection got up=%d down=%d, want 100/200", up, down)
+	}
+	if _, err := os.Lstat(env.stateFile + ".corrupt"); !os.IsNotExist(err) {
+		t.Fatalf("leaf symlink must not produce .corrupt backup, lstat err=%v", err)
+	}
+
+	fi, err := os.Lstat(env.stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		t.Fatalf("atomic Rename should replace leaf symlink with regular file, mode=%s", fi.Mode())
+	}
+	st := readLedgerState(t, env.stateFile)
+	if st.CycleUp != 100 || st.CycleDown != 200 {
+		t.Fatalf("persisted cold-start state = %+v, want 100/200", st)
+	}
+
+	gotTarget, err := os.ReadFile(targetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotTarget) != string(targetPayload) {
+		t.Fatalf("symlink target was modified: got %s, want %s", gotTarget, targetPayload)
+	}
+}
+
 func TestTrafficLedgerLegacyNetStaticMigration(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("proc stub only applies on linux")
