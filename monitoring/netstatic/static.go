@@ -245,17 +245,20 @@ func flushCacheLocked(ts uint64) {
 	staticCache = make(map[string][]TrafficData)
 }
 
-// startGoroutinesLocked 启动采集和保存的 goroutines（调用前必须已持有锁）
-func startGoroutinesLocked() {
+// startGoroutinesLocked 启动采集和保存的 goroutines（调用前必须已持有锁）。
+// 当前轮次的 detectTicker/saveTicker/stopCh 必须以参数传入并由 goroutine 捕获：
+// SetNewConfig()/Stop() 覆盖包级全局变量时，尚未退出的旧 goroutine 不会读到
+// 新一轮对象（数据竞态），且能凭本轮 stopCh 及时退出（不泄漏）。
+func startGoroutinesLocked(detect *time.Ticker, save *time.Ticker, stop chan struct{}) {
 	// 采集 goroutine
 	go func() {
 		for {
 			select {
-			case <-detectTicker.C:
+			case <-detect.C:
 				mu.Lock()
 				sampleOnceLocked()
 				mu.Unlock()
-			case <-stopCh:
+			case <-stop:
 				return
 			}
 		}
@@ -265,13 +268,13 @@ func startGoroutinesLocked() {
 	go func() {
 		for {
 			select {
-			case t := <-saveTicker.C:
+			case t := <-save.C:
 				mu.Lock()
 				flushCacheLocked(uint64(t.Unix()))
 				purgeExpiredLocked()
 				_ = saveToFileLocked()
 				mu.Unlock()
-			case <-stopCh:
+			case <-stop:
 				return
 			}
 		}
@@ -280,8 +283,10 @@ func startGoroutinesLocked() {
 
 // GetNetStatic 获取当前的所有流量统计数据
 func GetNetStatic() (*NetStatic, error) {
-	mu.RLock()
-	defer mu.RUnlock()
+	// ensureInitLocked 会惰性初始化并写入包级状态，读接口必须持写锁；
+	// 若用读锁，并发惰性初始化与写路径之间会构成数据竞态。
+	mu.Lock()
+	defer mu.Unlock()
 	ensureInitLocked()
 	// 合并 store + cache（cache 不合并为单点，直接以原样返回临时视图）
 	merged := NetStatic{Interfaces: map[string][]TrafficData{}, Config: configOrDefault(config)}
@@ -298,11 +303,13 @@ func GetNetStatic() (*NetStatic, error) {
 
 // StartOrContinue 开始或继续流量统计
 func StartOrContinue() error {
+	mu.Lock()
+	defer mu.Unlock()
+	// running 检查必须在锁内：否则并发调用都可能在锁外读到 false，
+	// 重复创建 ticker 与 goroutines
 	if running {
 		return nil
 	}
-	mu.Lock()
-	defer mu.Unlock()
 	ensureInitLocked()
 	// 读取历史
 	if err := loadFromFileLocked(); err != nil {
@@ -315,7 +322,7 @@ func StartOrContinue() error {
 	running = true
 
 	// 启动 goroutines
-	startGoroutinesLocked()
+	startGoroutinesLocked(detectTicker, saveTicker, stopCh)
 	return nil
 }
 
@@ -356,8 +363,8 @@ func Stop() error {
 
 // GetNetStaticBetween 获取指定时间段内的流量统计数据，start和end为unix时间戳
 func GetNetStaticBetween(start, end uint64) (*NetStatic, error) {
-	mu.RLock()
-	defer mu.RUnlock()
+	mu.Lock()
+	defer mu.Unlock()
 	ensureInitLocked()
 	res := NetStatic{Interfaces: map[string][]TrafficData{}, Config: configOrDefault(config)}
 	inRange := func(ts uint64) bool { return (start == 0 || ts >= start) && (end == 0 || ts <= end) }
@@ -385,8 +392,8 @@ func GetNetStaticBetween(start, end uint64) (*NetStatic, error) {
 
 // GetTotalTraffic 获取总流量统计数据, key为网卡名称, value为对应的流量数据总和
 func GetTotalTraffic() (map[string]TrafficData, error) {
-	mu.RLock()
-	defer mu.RUnlock()
+	mu.Lock()
+	defer mu.Unlock()
 	ensureInitLocked()
 	res := map[string]TrafficData{}
 	add := func(name string, tx, rx uint64) {
@@ -416,8 +423,8 @@ func GetTotalTraffic() (map[string]TrafficData, error) {
 
 // GetTotalTrafficBetween 获取指定时间段内的总流量统计数据，start和end为unix时间戳
 func GetTotalTrafficBetween(start, end uint64) (map[string]TrafficData, error) {
-	mu.RLock()
-	defer mu.RUnlock()
+	mu.Lock()
+	defer mu.Unlock()
 	ensureInitLocked()
 	res := map[string]TrafficData{}
 	inRange := func(ts uint64) bool { return (start == 0 || ts >= start) && (end == 0 || ts <= end) }
@@ -497,7 +504,7 @@ func SetNewConfig(newCfg NetStaticConfig) error {
 		stopCh = make(chan struct{})
 
 		// 重新启动 goroutines
-		startGoroutinesLocked()
+		startGoroutinesLocked(detectTicker, saveTicker, stopCh)
 
 		// 当配置了指定网卡白名单时，清理不在白名单内的缓存与上次计数，避免无用数据积累
 		if len(cfg.Nics) > 0 {
