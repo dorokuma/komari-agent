@@ -1,6 +1,9 @@
 package netstatic
 
 import (
+	"encoding/json"
+	"math"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -47,6 +50,7 @@ func TestConcurrentStartStopReconfig(t *testing.T) {
 	SaveFilePath = filepath.Join(t.TempDir(), "net_static.json")
 	resetNetStaticState(t)
 	time.Sleep(200 * time.Millisecond) // 等待前序用例残留 goroutine 完全退出
+	runtime.GC()                       // 首次 GC 会启动后台 mark worker，先将其计入基线
 	base := runtime.NumGoroutine()
 
 	const workers = 8
@@ -100,6 +104,7 @@ func TestOldGenerationGoroutinesExitOnReconfig(t *testing.T) {
 	SaveFilePath = filepath.Join(t.TempDir(), "net_static.json")
 	resetNetStaticState(t)
 	time.Sleep(300 * time.Millisecond)
+	runtime.GC()
 	base := runtime.NumGoroutine()
 
 	if err := StartOrContinue(); err != nil {
@@ -120,4 +125,89 @@ func TestOldGenerationGoroutinesExitOnReconfig(t *testing.T) {
 		t.Fatalf("Stop failed: %v", err)
 	}
 	waitForGoroutineCountLe(t, base, 10*time.Second, "after Stop")
+}
+
+// TestInvalidConfigPreservesTraffic 回归旧脏配置启动与运行中无效重配：
+// 间隔必须能表示正 Duration，零值仍表示不修改，历史记录不能被清空。
+func TestInvalidConfigPreservesTraffic(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  NetStaticConfig
+	}{
+		{name: "negative_detect", cfg: NetStaticConfig{DetectInterval: -1}},
+		{name: "subnanosecond_detect", cfg: NetStaticConfig{DetectInterval: 1e-12}},
+		{name: "negative_save", cfg: NetStaticConfig{SaveInterval: -5}},
+		{name: "subnanosecond_save", cfg: NetStaticConfig{SaveInterval: 1e-12}},
+		{name: "negative_preserve", cfg: NetStaticConfig{DataPreserveDay: -1}},
+		{name: "zero_sentinel", cfg: NetStaticConfig{DetectInterval: 0}},
+		{name: "nan_intervals", cfg: NetStaticConfig{DetectInterval: math.NaN(), SaveInterval: math.NaN()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldPath := SaveFilePath
+			SaveFilePath = filepath.Join(t.TempDir(), "net_static.json")
+			t.Cleanup(func() { SaveFilePath = oldPath })
+			runtime.GC()
+			base := runtime.NumGoroutine()
+			t.Cleanup(func() {
+				resetNetStaticState(t)
+				waitForGoroutineCountLe(t, base, 10*time.Second, "invalid config cleanup")
+			})
+			resetNetStaticState(t)
+			record := TrafficData{Timestamp: nowUnix() - 24*60*60, Tx: 123, Rx: 456}
+			seed := NetStatic{Config: tc.cfg, Interfaces: map[string][]TrafficData{"test-nic": {record}}}
+			if math.IsNaN(tc.cfg.DetectInterval) || math.IsNaN(tc.cfg.SaveInterval) {
+				// JSON 不允许 NaN；从未初始化的内存配置走同一启动路径。
+				mu.Lock()
+				config, store = tc.cfg, seed
+				mu.Unlock()
+			} else {
+				data, err := json.Marshal(seed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(SaveFilePath, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(stage string, ns *NetStatic, want NetStaticConfig) {
+				t.Helper()
+				if ns.Config.DetectInterval != want.DetectInterval || ns.Config.SaveInterval != want.SaveInterval || ns.Config.DataPreserveDay != want.DataPreserveDay {
+					t.Fatalf("%s: config = %+v, want %+v", stage, ns.Config, want)
+				}
+				if got := ns.Interfaces["test-nic"]; len(got) != 1 || got[0] != record {
+					t.Fatalf("%s: history = %+v, want [%+v]", stage, got, record)
+				}
+			}
+			checkMemory := func(stage string, want NetStaticConfig) {
+				t.Helper()
+				ns, err := GetNetStatic()
+				if err != nil {
+					t.Fatal(err)
+				}
+				check(stage, ns, want)
+			}
+			if err := StartOrContinue(); err != nil {
+				t.Fatalf("StartOrContinue: %v", err)
+			}
+			checkMemory("start", NetStaticConfig{DetectInterval: DefaultDetectInterval, SaveInterval: DefaultSaveInterval, DataPreserveDay: DefaultDataPreserveDay})
+			valid := NetStaticConfig{DetectInterval: 10, SaveInterval: 20, DataPreserveDay: 3, Nics: []string{"test-nic"}}
+			if err := SetNewConfig(valid); err != nil {
+				t.Fatalf("valid SetNewConfig: %v", err)
+			}
+			checkMemory("valid update", valid)
+			if err := SetNewConfig(tc.cfg); err != nil {
+				t.Fatalf("invalid SetNewConfig: %v", err)
+			}
+			checkMemory("invalid update", valid)
+			data, err := os.ReadFile(SaveFilePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var persisted NetStatic
+			if err := json.Unmarshal(data, &persisted); err != nil {
+				t.Fatal(err)
+			}
+			check("persisted", &persisted, valid)
+		})
+	}
 }
