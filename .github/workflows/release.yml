@@ -3,13 +3,58 @@ name: Release Binaries
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing GitHub Release tag to build and attach binaries for."
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
+  resolve-and-validate:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Resolve and validate release tag
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_RELEASE_TAG"
+          else
+            TAG="$RELEASE_TAG"
+          fi
+          tag_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          if [ -z "$TAG" ]; then
+            echo "::error::Release tag must not be empty." >&2
+            exit 1
+          fi
+          if ! [[ "$TAG" =~ $tag_re ]]; then
+            echo "::error::Release tag rejected: expected ${tag_re} (no whitespace, quotes, shell metachars, leading '-', '..', or '/')." >&2
+            exit 1
+          fi
+          case "$TAG" in
+            *..*)
+              echo "::error::Release tag must not contain '..'." >&2
+              exit 1
+            ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "resolve-and-validate: ok (${TAG})"
+        shell: bash
+
   build-and-attach:
-    if: ${{ !github.event.release.prerelease }}
+    needs: resolve-and-validate
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
     runs-on: ubuntu-latest
 
     strategy:
@@ -30,6 +75,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-and-validate.outputs.tag }}
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -41,7 +88,7 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: 0
-          VERSION: ${{ github.event.release.tag_name }}
+          VERSION: ${{ needs.resolve-and-validate.outputs.tag }}
         run: |
           BINARY_NAME=komari-agent-${{ matrix.goos }}-${{ matrix.goarch }}
           if [ "${{ matrix.goos }}" = "windows" ]; then
@@ -50,17 +97,60 @@ jobs:
             # macOS binaries typically do not have a file extension
             true
           fi
-            go build -trimpath -ldflags="-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION}" -o $BINARY_NAME
+          go build -trimpath -ldflags="-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION}" -o "$BINARY_NAME"
 
       - name: Upload binary to release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-and-validate.outputs.tag }}
         run: |
+          set -euo pipefail
           BINARY_NAME=komari-agent-${{ matrix.goos }}-${{ matrix.goarch }}
           if [ "${{ matrix.goos }}" = "windows" ]; then
             BINARY_NAME=${BINARY_NAME}.exe
           elif [ "${{ matrix.goos }}" = "darwin" ]; then
             true
           fi
-          gh release upload ${{ github.event.release.tag_name }} $BINARY_NAME --repo ${{ github.repository }}
+          gh release upload "$TAG" "$BINARY_NAME" --clobber --repo "$GITHUB_REPOSITORY"
+        shell: bash
+
+      - name: Upload binary as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: komari-agent-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: komari-agent-${{ matrix.goos }}-${{ matrix.goarch }}*
+
+  publish-checksums:
+    needs: [resolve-and-validate, build-and-attach]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Download all binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        env:
+          TAG: ${{ needs.resolve-and-validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd artifacts
+          count=$(find . -maxdepth 1 -type f -name 'komari-agent-*' | wc -l)
+          if [ "$count" -ne 14 ]; then
+            echo "::error::Expected 14 binaries, found ${count}." >&2
+            find . -maxdepth 1 -type f | sort >&2
+            exit 1
+          fi
+          sha256sum komari-agent-* | LC_ALL=C sort > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload SHA256SUMS to release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-and-validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" artifacts/SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
         shell: bash
