@@ -69,7 +69,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve-and-validate.outputs.tag }}
+          ref: refs/tags/${{ needs.resolve-and-validate.outputs.tag }}
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -103,9 +103,9 @@ jobs:
           REPO_NAME="${REPO#*/}"
           is_latest="$(gh api graphql \
             -f 'query=query($owner: String!, $name: String!, $tag: String!) { repository(owner: $owner, name: $name) { release(tagName: $tag) { isLatest } } }' \
-            -F owner="$REPO_OWNER" \
-            -F name="$REPO_NAME" \
-            -F tag="$TAG" \
+            -f owner="$REPO_OWNER" \
+            -f name="$REPO_NAME" \
+            -f tag="$TAG" \
             --jq '.data.repository.release.isLatest')"
           echo "is_latest=$is_latest" >> "$GITHUB_OUTPUT"
 

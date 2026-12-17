@@ -76,7 +76,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve-and-validate.outputs.tag }}
+          ref: refs/tags/${{ needs.resolve-and-validate.outputs.tag }}
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -123,7 +123,8 @@ jobs:
   publish-checksums:
     needs: [resolve-and-validate, build-and-attach]
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      contents: write
     steps:
       - name: Download all binaries
         uses: actions/download-artifact@v4
