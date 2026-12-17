@@ -4,6 +4,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing GitHub Release tag to build and publish Docker images for."
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,7 +19,46 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  resolve-and-validate:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Resolve and validate release tag
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_RELEASE_TAG"
+          else
+            TAG="$RELEASE_TAG"
+          fi
+          tag_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          if [ -z "$TAG" ]; then
+            echo "::error::Release tag must not be empty." >&2
+            exit 1
+          fi
+          if ! [[ "$TAG" =~ $tag_re ]]; then
+            echo "::error::Release tag rejected: expected ${tag_re} (no whitespace, quotes, shell metachars, leading '-', '..', or '/')." >&2
+            exit 1
+          fi
+          case "$TAG" in
+            *..*)
+              echo "::error::Release tag must not contain '..'." >&2
+              exit 1
+            ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "resolve-and-validate: ok (${TAG})"
+        shell: bash
+
   build-and-push-multi-arch:
+    needs: resolve-and-validate
     if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
     runs-on: ubuntu-latest
     permissions:
@@ -24,6 +68,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.resolve-and-validate.outputs.tag }}
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -34,11 +80,9 @@ jobs:
         env:
           GOOS: linux
           CGO_ENABLED: 0
+          VERSION: ${{ needs.resolve-and-validate.outputs.tag }}
         run: |
-          VERSION="${{ github.event.release.tag_name }}"
-          if [ -z "$VERSION" ]; then
-            VERSION="${{ github.sha }}"
-          fi
+          set -euo pipefail
           LDFLAGS="-s -w -X github.com/komari-monitor/komari-agent/update.CurrentVersion=${VERSION}"
 
           echo "Building for linux/amd64..."
@@ -46,6 +90,24 @@ jobs:
 
           echo "Building for linux/arm64..."
           GOARCH=arm64 go build -trimpath -ldflags="$LDFLAGS" -o komari-agent-linux-arm64
+
+      - name: Check whether this is the latest GitHub release
+        id: release_meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-and-validate.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          REPO_OWNER="${REPO%%/*}"
+          REPO_NAME="${REPO#*/}"
+          is_latest="$(gh api graphql \
+            -f 'query=query($owner: String!, $name: String!, $tag: String!) { repository(owner: $owner, name: $name) { release(tagName: $tag) { isLatest } } }' \
+            -f owner="$REPO_OWNER" \
+            -f name="$REPO_NAME" \
+            -f tag="$TAG" \
+            --jq '.data.repository.release.isLatest')"
+          echo "is_latest=$is_latest" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -66,8 +128,8 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=${{ github.event.release.tag_name }}
-            type=raw,value=latest
+            type=raw,value=${{ needs.resolve-and-validate.outputs.tag }}
+            type=raw,value=latest,enable=${{ steps.release_meta.outputs.is_latest == 'true' }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v5
