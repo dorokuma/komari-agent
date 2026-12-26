@@ -75,17 +75,22 @@ func loadAutoDiscoveryConfig() (*AutoDiscoveryConfig, error) {
 
 // saveAutoDiscoveryConfig 保存自动发现配置
 func saveAutoDiscoveryConfig(config *AutoDiscoveryConfig) error {
-	configPath := getAutoDiscoveryFilePath()
+	return saveAutoDiscoveryConfigToPath(getAutoDiscoveryFilePath(), config)
+}
 
+func saveAutoDiscoveryConfigToPath(configPath string, config *AutoDiscoveryConfig) error {
 	// 序列化为JSON
 	data, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal auto-discovery config: %v", err)
 	}
 
-	// 写入文件
-	if err := os.WriteFile(configPath, data, 0644); err != nil {
+	// 以 0600 权限写入，并显式 Chmod 收紧可能已存在的宽松权限文件
+	if err := os.WriteFile(configPath, data, 0o600); err != nil {
 		return fmt.Errorf("failed to write auto-discovery config: %v", err)
+	}
+	if err := os.Chmod(configPath, 0o600); err != nil {
+		return fmt.Errorf("failed to chmod auto-discovery config: %v", err)
 	}
 
 	log.Printf("Auto-discovery config saved to: %s", configPath)

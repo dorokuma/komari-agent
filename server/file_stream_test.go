@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	pkg_flags "github.com/komari-monitor/komari-agent/cmd/flags"
 )
@@ -133,7 +134,7 @@ func TestReceiveUploadStreamWritesWithoutBufferingWholeBody(t *testing.T) {
 		"transfer_id":    "transfer-id",
 		"transfer_token": "relay-token",
 		"path":           target,
-		"upload_id":      "upload-id",
+		"upload_id":      "11111111-1111-4111-8111-111111111111",
 		"offset":         int64(0),
 		"chunk_index":    int64(0),
 		"chunk_count":    int64(1),
@@ -147,7 +148,7 @@ func TestReceiveUploadStreamWritesWithoutBufferingWholeBody(t *testing.T) {
 	if len(raw) == 0 {
 		t.Fatal("receiveUploadStream returned an empty result")
 	}
-	partPath := uploadPartPathFor(resolveFilePath(target), "upload-id")
+	partPath := uploadPartPathFor(resolveFilePath(target), "11111111-1111-4111-8111-111111111111")
 	got, err := os.ReadFile(partPath)
 	if err != nil {
 		t.Fatalf("read part file: %v", err)
@@ -163,7 +164,7 @@ func TestUploadStreamChunksWriteAtDistinctOffsets(t *testing.T) {
 	target := filepath.Join(root, "parallel.bin")
 	first := uploadStreamSpec{
 		Path:       resolveFilePath(target),
-		UploadID:   "parallel-upload",
+		UploadID:   "22222222-2222-4222-8222-222222222222",
 		Offset:     0,
 		ChunkIndex: 0,
 		ChunkCount: 3,
@@ -197,7 +198,7 @@ func TestUploadStreamChunksWriteAtDistinctOffsets(t *testing.T) {
 	if secondErr != nil || thirdErr != nil {
 		t.Fatalf("parallel writes failed: second=%v third=%v", secondErr, thirdErr)
 	}
-	partPath := uploadPartPathFor(resolveFilePath(target), "parallel-upload")
+	partPath := uploadPartPathFor(resolveFilePath(target), "22222222-2222-4222-8222-222222222222")
 	got, err := os.ReadFile(partPath)
 	if err != nil {
 		t.Fatalf("read parallel part: %v", err)
@@ -212,7 +213,7 @@ func TestFirstUploadStreamRetryPreservesOtherParts(t *testing.T) {
 	root := t.TempDir()
 	spec := uploadStreamSpec{
 		Path:       resolveFilePath(filepath.Join(root, "retry.bin")),
-		UploadID:   "retry-first-stream",
+		UploadID:   "33333333-3333-4333-8333-333333333333",
 		ChunkIndex: 0,
 		ChunkCount: 2,
 		TotalSize:  8,
@@ -249,7 +250,7 @@ func TestCommitFileUploadFinalizesRawStream(t *testing.T) {
 	target := filepath.Join(root, "committed.bin")
 	spec := uploadStreamSpec{
 		Path:       resolveFilePath(target),
-		UploadID:   "commit-upload",
+		UploadID:   "44444444-4444-4444-8444-444444444444",
 		ChunkIndex: 0,
 		ChunkCount: 2,
 		TotalSize:  8,
@@ -318,4 +319,143 @@ func TestCancelUploadStreamsInterruptsActiveStream(t *testing.T) {
 	}
 	end()
 	waitUploadStreams("cancel-active")
+}
+
+func TestUploadOperationsRejectInvalidAndTraversalUploadIDs(t *testing.T) {
+	resetUploadStreamState(t)
+	root := t.TempDir()
+	target := filepath.Join(root, "target.bin")
+
+	badIDs := []string{
+		"../escape",
+		"sub/dir",
+		`sub\dir`,
+		"..",
+		"not-a-uuid",
+		"11111111-1111-4111-8111-11111111111g",
+		"11111111-1111-4111-8111-111111111111/extra",
+	}
+
+	for _, id := range badIDs {
+		if _, err := parseUploadStreamSpec(map[string]interface{}{
+			"path":        target,
+			"upload_id":   id,
+			"offset":      int64(0),
+			"chunk_index": int64(0),
+			"chunk_count": int64(1),
+			"total_size":  int64(4),
+			"chunk_size":  int64(4),
+			"first":       true,
+		}); err == nil {
+			t.Fatalf("parseUploadStreamSpec accepted invalid upload_id %q", id)
+		}
+		if _, err := writeUploadStreamChunk(uploadStreamSpec{
+			Path:       resolveFilePath(target),
+			UploadID:   id,
+			ChunkIndex: 0,
+			ChunkCount: 1,
+			TotalSize:  4,
+			ChunkSize:  4,
+			Expected:   4,
+			First:      true,
+		}, bytes.NewReader([]byte("abcd"))); err == nil {
+			t.Fatalf("writeUploadStreamChunk accepted invalid upload_id %q", id)
+		}
+		if _, err := commitFileUpload(map[string]interface{}{
+			"path":        target,
+			"upload_id":   id,
+			"chunk_count": int64(1),
+			"total_size":  int64(4),
+			"chunk_size":  int64(4),
+		}); err == nil {
+			t.Fatalf("commitFileUpload accepted invalid upload_id %q", id)
+		}
+		if _, err := cancelFileUpload(map[string]interface{}{
+			"path":      target,
+			"upload_id": id,
+		}); err == nil {
+			t.Fatalf("cancelFileUpload accepted invalid upload_id %q", id)
+		}
+	}
+}
+
+func TestCleanupExpiredUploadsRemovesIdleAndKeepsActive(t *testing.T) {
+	resetUploadStreamState(t)
+	root := t.TempDir()
+
+	expiredID := "55555555-5555-4555-8555-555555555555"
+	activeID := "66666666-6666-4666-8666-666666666666"
+	freshID := "77777777-7777-4777-8777-777777777777"
+
+	for _, id := range []string{expiredID, activeID, freshID} {
+		target := filepath.Join(root, id+".bin")
+		_, err := writeUploadStreamChunk(uploadStreamSpec{
+			Path:       resolveFilePath(target),
+			UploadID:   id,
+			ChunkIndex: 0,
+			ChunkCount: 2,
+			TotalSize:  8,
+			ChunkSize:  4,
+			Expected:   4,
+			First:      true,
+		}, bytes.NewReader([]byte("data")))
+		if err != nil {
+			t.Fatalf("write chunk for %s: %v", id, err)
+		}
+	}
+
+	// Mark expiredID and activeID as old (> 1h), keep freshID recent.
+	oldTime := time.Now().Add(-2 * time.Hour)
+	uploadChunksMu.Lock()
+	expState := uploadChunks[expiredID]
+	expState.CreatedAt = oldTime
+	uploadChunks[expiredID] = expState
+	actState := uploadChunks[activeID]
+	actState.CreatedAt = oldTime
+	uploadChunks[activeID] = actState
+	uploadChunksMu.Unlock()
+
+	// Register an active stream for activeID so cleanup must skip it.
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	endActive, err := beginUploadStream(activeID, "stream-1", cancel)
+	if err != nil {
+		t.Fatalf("beginUploadStream: %v", err)
+	}
+	defer endActive()
+
+	// Ensure a write lock exists for expiredID to verify it gets pruned too.
+	_ = uploadWriteLock(expiredID)
+
+	cleanupExpiredUploads(time.Now())
+
+	uploadChunksMu.Lock()
+	_, expStillInMem := uploadChunks[expiredID]
+	_, actStillInMem := uploadChunks[activeID]
+	_, freshStillInMem := uploadChunks[freshID]
+	uploadChunksMu.Unlock()
+
+	if expStillInMem {
+		t.Fatal("expired idle upload remained in uploadChunks")
+	}
+	if !actStillInMem {
+		t.Fatal("active upload was erroneously removed during cleanup")
+	}
+	if !freshStillInMem {
+		t.Fatal("fresh upload was erroneously removed during cleanup")
+	}
+
+	if _, err := os.Stat(expState.TempPath); !os.IsNotExist(err) {
+		t.Fatalf("expired .part file still exists: %v", err)
+	}
+	if _, err := os.Stat(actState.TempPath); err != nil {
+		t.Fatalf("active .part file was removed: %v", err)
+	}
+
+	uploadWriteLocksMu.Lock()
+	_, expLockStillExists := uploadWriteLocks[expiredID]
+	uploadWriteLocksMu.Unlock()
+	if expLockStillExists {
+		t.Fatal("expired upload write lock leaked in uploadWriteLocks")
+	}
 }

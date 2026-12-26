@@ -2,8 +2,11 @@ package update
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -392,5 +395,49 @@ func testRelease(tag string, prerelease, draft bool, publishedAt time.Time, asse
 		HTMLURL:     "https://example.com/" + tag,
 		PublishedAt: publishedAt,
 		Assets:      assets,
+	}
+}
+
+func TestListGitHubReleasesUsesLocalClientWithoutMutatingDefaultClient(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/dorokuma/komari-agent/releases" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`[{"tag_name":"Snapshot-2607061200","prerelease":true,"draft":false,"assets":[]}]`))
+	}))
+	defer srv.Close()
+
+	origDefault := http.DefaultClient
+	localClient := &http.Client{Timeout: 5 * time.Second}
+
+	// Concurrently read http.DefaultClient while calling listGitHubReleasesWithClient
+	// to confirm no data race or global mutation occurs under -race.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			if http.DefaultClient != origDefault {
+				t.Errorf("http.DefaultClient pointer was mutated")
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		releases, err := listGitHubReleasesWithClient(localClient, srv.URL, "dorokuma", "komari-agent")
+		if err != nil {
+			t.Errorf("listGitHubReleasesWithClient error: %v", err)
+			return
+		}
+		if len(releases) != 1 || releases[0].TagName != "Snapshot-2607061200" {
+			t.Errorf("unexpected releases: %+v", releases)
+		}
+	}()
+	wg.Wait()
+
+	if http.DefaultClient != origDefault {
+		t.Fatal("http.DefaultClient was unexpectedly modified")
 	}
 }

@@ -29,6 +29,8 @@ const (
 	defaultTransferChunkSize = int64(25 * 1024 * 1024)
 	maxTransferChunkSize     = int64(128 * 1024 * 1024)
 	searchResultLimit        = 500
+	uploadChunkIdleTTL       = time.Hour
+	uploadCleanupInterval    = 5 * time.Minute
 )
 
 type fileInfo struct {
@@ -59,9 +61,109 @@ type uploadChunkState struct {
 }
 
 var (
-	uploadChunksMu = sync.Mutex{}
-	uploadChunks   = make(map[string]uploadChunkState)
+	uploadChunksMu    = sync.Mutex{}
+	uploadChunks      = make(map[string]uploadChunkState)
+	uploadCleanupOnce sync.Once
 )
+
+// isValidUploadID validates that id is a canonical 36-character UUID
+// (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx), rejecting path separators or "..".
+func isValidUploadID(id string) bool {
+	if len(id) != 36 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+			if !isHex {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func startUploadChunkCleanup() {
+	go func() {
+		ticker := time.NewTicker(uploadCleanupInterval)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			cleanupExpiredUploads(now)
+		}
+	}()
+}
+
+func cleanupExpiredUploads(now time.Time) {
+	cleanupExpiredUploadsWithTTL(now, uploadChunkIdleTTL)
+}
+
+// cleanupExpiredUploadsWithTTL reclaims upload sessions idle past ttl when no
+// active stream or commit/cancel lock is in flight, deleting both memory state
+// and orphaned .part files.
+func cleanupExpiredUploadsWithTTL(now time.Time, ttl time.Duration) {
+	uploadLifecycleMu.Lock()
+	pruneUploadLifecyclesLocked(now)
+	uploadLifecycleMu.Unlock()
+
+	uploadChunksMu.Lock()
+	var expiredIDs []string
+	for id, state := range uploadChunks {
+		if !state.CreatedAt.IsZero() && now.Sub(state.CreatedAt) >= ttl {
+			expiredIDs = append(expiredIDs, id)
+		}
+	}
+	uploadChunksMu.Unlock()
+
+	for _, id := range expiredIDs {
+		uploadLifecycleMu.Lock()
+		lc := uploadLifecycles[id]
+		active := lc != nil && lc.active > 0
+		uploadLifecycleMu.Unlock()
+		if active {
+			continue
+		}
+
+		writeLock := uploadWriteLock(id)
+		if !writeLock.TryLock() {
+			continue
+		}
+
+		var tempPath string
+		removed := false
+		stillExists := false
+
+		// Lock order: writeLock -> uploadLifecycleMu -> uploadChunksMu
+		uploadLifecycleMu.Lock()
+		lc = uploadLifecycles[id]
+		if lc == nil || lc.active == 0 {
+			uploadChunksMu.Lock()
+			if state, exists := uploadChunks[id]; exists {
+				stillExists = true
+				if !state.CreatedAt.IsZero() && now.Sub(state.CreatedAt) >= ttl {
+					tempPath = state.TempPath
+					delete(uploadChunks, id)
+					removed = true
+				}
+			}
+			uploadChunksMu.Unlock()
+		}
+		uploadLifecycleMu.Unlock()
+
+		if removed && tempPath != "" {
+			_ = os.Remove(tempPath)
+		}
+		writeLock.Unlock()
+		if removed || !stillExists {
+			forgetUploadWriteLock(id)
+		}
+	}
+}
 
 type searchMatch struct {
 	Path  string `json:"path"`
@@ -569,6 +671,9 @@ func cancelFileUpload(args map[string]interface{}) (json.RawMessage, error) {
 	if uploadID == "" {
 		return nil, errors.New("upload_id is required")
 	}
+	if !isValidUploadID(uploadID) {
+		return nil, errors.New("invalid upload_id")
+	}
 	// Stop any Agent-side HTTP body readers before removing the temporary file.
 	// This lets an explicit cancel interrupt a slow relay instead of waiting for
 	// the current chunk to drain.
@@ -623,6 +728,9 @@ func commitFileUpload(args map[string]interface{}) (json.RawMessage, error) {
 	chunkCount := argInt64(args, "chunk_count")
 	if uploadID == "" {
 		return nil, errors.New("upload_id is required")
+	}
+	if !isValidUploadID(uploadID) {
+		return nil, errors.New("invalid upload_id")
 	}
 	if path == string(filepath.Separator) || path == "." {
 		return nil, errors.New("upload path must be a file")

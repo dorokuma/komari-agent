@@ -35,6 +35,7 @@ var (
 const (
 	v2SeenEventTTL   = 10 * time.Minute
 	v2SeenEventLimit = 4096
+	wsReadWait       = 90 * time.Second
 )
 
 // minPositiveInterval 将定时器间隔钳制为至少 1（单位由调用方决定：秒或分钟），
@@ -356,8 +357,27 @@ func connectWebSocket(websocketEndpoint string) (*ws.SafeConn, error) {
 }
 
 func handleWebSocketMessages(conn *ws.SafeConn, done chan<- struct{}) {
+	handleWebSocketMessagesWithReadWait(conn, done, wsReadWait)
+}
+
+func handleWebSocketMessagesWithReadWait(conn *ws.SafeConn, done chan<- struct{}, readWait time.Duration) {
 	defer close(done)
+	if readWait > 0 {
+		if err := conn.SetReadDeadline(time.Now().Add(readWait)); err != nil {
+			log.Println("WebSocket set read deadline error:", err)
+			return
+		}
+		conn.SetPongHandler(func(string) error {
+			return conn.SetReadDeadline(time.Now().Add(readWait))
+		})
+	}
 	for {
+		if readWait > 0 {
+			if err := conn.SetReadDeadline(time.Now().Add(readWait)); err != nil {
+				log.Println("WebSocket set read deadline error:", err)
+				return
+			}
+		}
 		_, message_raw, err := conn.ReadMessage()
 		if err != nil {
 			log.Println("WebSocket read error:", err)

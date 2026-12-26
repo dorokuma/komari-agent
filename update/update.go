@@ -51,9 +51,10 @@ func runPreExitHook() {
 }
 
 const (
-	snapshotVersionPrefix = "Snapshot-"
-	containerMarkerPath   = "/.komari-agent-container"
-	githubAPIBaseURL      = "https://api.github.com"
+	snapshotVersionPrefix      = "Snapshot-"
+	containerMarkerPath        = "/.komari-agent-container"
+	githubAPIBaseURL           = "https://api.github.com"
+	maxGitHubReleasesPageBytes = 16 << 20
 )
 
 type buildTrack int
@@ -187,12 +188,20 @@ func splitRepoSlug(slug string) (string, string, error) {
 }
 
 func listGitHubReleases(owner, repo string) ([]githubRelease, error) {
+	return listGitHubReleasesWithClient(dnsresolver.GetHTTPClient(60*time.Second), githubAPIBaseURL, owner, repo)
+}
+
+func listGitHubReleasesWithClient(client *http.Client, apiBaseURL, owner, repo string) ([]githubRelease, error) {
+	if client == nil {
+		client = dnsresolver.GetHTTPClient(60 * time.Second)
+	}
+	baseURL := strings.TrimRight(apiBaseURL, "/")
 	var releases []githubRelease
 
 	for page := 1; ; page++ {
 		endpoint := fmt.Sprintf(
 			"%s/repos/%s/%s/releases?per_page=100&page=%d",
-			githubAPIBaseURL,
+			baseURL,
 			url.PathEscape(owner),
 			url.PathEscape(repo),
 			page,
@@ -208,7 +217,7 @@ func listGitHubReleases(owner, repo string) ([]githubRelease, error) {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("failed to list GitHub releases: %w", err)
 		}
@@ -219,12 +228,19 @@ func listGitHubReleases(owner, repo string) ([]githubRelease, error) {
 			return nil, fmt.Errorf("GitHub releases API returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubReleasesPageBytes+1))
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("failed to read GitHub releases response: %w", err)
+		}
+		if int64(len(body)) > maxGitHubReleasesPageBytes {
+			return nil, fmt.Errorf("GitHub releases response exceeds %d bytes limit", maxGitHubReleasesPageBytes)
+		}
+
 		var pageReleases []githubRelease
-		if err := json.NewDecoder(resp.Body).Decode(&pageReleases); err != nil {
-			_ = resp.Body.Close()
+		if err := json.Unmarshal(body, &pageReleases); err != nil {
 			return nil, fmt.Errorf("failed to decode GitHub releases response: %w", err)
 		}
-		_ = resp.Body.Close()
 
 		releases = append(releases, pageReleases...)
 		if len(pageReleases) < 100 {
@@ -379,14 +395,16 @@ func checkAndUpdateSnapshot(updater selfUpdater, listReleases releaseLister, isC
 func CheckAndUpdate() error {
 	log.Println("Checking update...")
 
-	http.DefaultClient = dnsresolver.GetHTTPClient(60 * time.Second)
+	httpClient := dnsresolver.GetHTTPClient(60 * time.Second)
 	updater, err := selfupdate.NewUpdater(selfupdate.Config{})
 	if err != nil {
 		return fmt.Errorf("failed to create updater: %v", err)
 	}
 
 	if detectBuildTrack(CurrentVersion) == snapshotTrack {
-		return checkAndUpdateSnapshot(updater, listGitHubReleases, isContainerAgent)
+		return checkAndUpdateSnapshot(updater, func(owner, repo string) ([]githubRelease, error) {
+			return listGitHubReleasesWithClient(httpClient, githubAPIBaseURL, owner, repo)
+		}, isContainerAgent)
 	}
 
 	currentSemVer, err := parseVersion(CurrentVersion)

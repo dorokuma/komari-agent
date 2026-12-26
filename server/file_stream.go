@@ -348,6 +348,9 @@ func parseUploadStreamSpec(args map[string]interface{}) (uploadStreamSpec, error
 	if spec.UploadID == "" {
 		return uploadStreamSpec{}, errors.New("upload_id is required")
 	}
+	if !isValidUploadID(spec.UploadID) {
+		return uploadStreamSpec{}, errors.New("invalid upload_id")
+	}
 	if spec.Path == string(filepath.Separator) || spec.Path == "." {
 		return uploadStreamSpec{}, errors.New("upload path must be a file")
 	}
@@ -391,6 +394,11 @@ func forgetUploadWriteLock(uploadID string) {
 }
 
 func writeUploadStreamChunk(spec uploadStreamSpec, source io.Reader) (json.RawMessage, error) {
+	if !isValidUploadID(spec.UploadID) {
+		return nil, errors.New("invalid upload_id")
+	}
+	uploadCleanupOnce.Do(startUploadChunkCleanup)
+
 	uploadChunksMu.Lock()
 	state, exists := uploadChunks[spec.UploadID]
 	if spec.First {
@@ -401,6 +409,7 @@ func writeUploadStreamChunk(spec uploadStreamSpec, source io.Reader) (json.RawMe
 				TargetPath:   spec.Path,
 				PartCount:    spec.ChunkCount,
 				Parts:        make(map[int64]struct{}),
+				CreatedAt:    time.Now(),
 			}
 			partPath := uploadPartPathFor(spec.Path, spec.UploadID)
 			file, openErr := os.OpenFile(partPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
