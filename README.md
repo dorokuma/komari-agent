@@ -48,9 +48,11 @@ Run with Docker (images are published for `linux/amd64` and `linux/arm64` from [
 docker run -d --name komari-agent \
   -e AGENT_ENDPOINT="https://monitor.example.com" \
   -e AGENT_TOKEN="<your-token>" \
-  -e AGENT_DISABLE_WEB_SSH=true \
-  ghcr.io/dorokuma/komari-agent:latest
+  ghcr.io/dorokuma/komari-agent:latest \
+  --disable-web-ssh
 ```
+
+`Dockerfile` sets `CMD ["--help"]` by default, so pass at least one flag (or `--`) after the image name to keep the agent running instead of printing help and exiting.
 
 ## Installation
 

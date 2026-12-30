@@ -48,9 +48,11 @@ export AGENT_DISABLE_WEB_SSH=true
 docker run -d --name komari-agent \
   -e AGENT_ENDPOINT="https://monitor.example.com" \
   -e AGENT_TOKEN="<your-token>" \
-  -e AGENT_DISABLE_WEB_SSH=true \
-  ghcr.io/dorokuma/komari-agent:latest
+  ghcr.io/dorokuma/komari-agent:latest \
+  --disable-web-ssh
 ```
+
+`Dockerfile` 的默认 `CMD` 是 `--help`，须在镜像名后传入参数（或 `--`）才会常驻运行，否则只会打印帮助并退出。
 
 ## 安装方式
 
